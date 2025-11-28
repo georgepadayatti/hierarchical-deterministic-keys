@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -13,8 +14,6 @@ import (
 )
 
 // HDK represents a node in the key tree managed by the Wallet Instance.
-// It contains the blinded public key, the blinding private key (factor), and the salt.
-// Ref: Page 18
 type HDK struct {
 	PublicKey      *ecdsa.PublicKey // pk: The WSCD-bound public key, blinded using sk
 	BlindingFactor *big.Int         // sk: The blinding private key
@@ -22,12 +21,10 @@ type HDK struct {
 }
 
 // DeriveRootHDK derives the initial Root HDK from the device public key and a random seed.
-// Ref: Page 19 "Deriving the root HDK"
 func DeriveRootHDK(devicePub *ecdsa.PublicKey, seed []byte) (*HDK, error) {
 	curve := devicePub.Curve
 
 	// Include device public key as HKDF salt (binds pk_dev to derivation)
-	// We choose Option A: seed as IKM, pkBytes as Salt.
 	pkBytes := elliptic.Marshal(curve, devicePub.X, devicePub.Y)
 	hkdfReader := hkdf.New(sha256.New, seed, pkBytes, []byte("HDK-Root-Derivation"))
 
@@ -49,11 +46,8 @@ func DeriveRootHDK(devicePub *ecdsa.PublicKey, seed []byte) (*HDK, error) {
 		if skRoot.Sign() != 0 {
 			break
 		}
-		// If zero, the loop continues and reads next bytes from HKDF stream
 	}
 
-	// 2. Calculate the Root Public Key: pk_root = pk_dev + (sk_root * G)
-	// Ref: Page 22 Table (Additive)
 	bx, by := curve.ScalarBaseMult(skRoot.Bytes())                    // [sk]G
 	rootPubX, rootPubY := curve.Add(devicePub.X, devicePub.Y, bx, by) // PK_dev + [sk]G
 
@@ -63,8 +57,7 @@ func DeriveRootHDK(devicePub *ecdsa.PublicKey, seed []byte) (*HDK, error) {
 		Y:     rootPubY,
 	}
 
-	// 3. Generate initial Salt.
-	// The PDF mentions salt is part of the HDK structure. We derive it from the seed as well.
+	// derive salt
 	salt := make([]byte, 32)
 	if _, err := io.ReadFull(hkdfReader, salt); err != nil {
 		return nil, err
@@ -78,58 +71,37 @@ func DeriveRootHDK(devicePub *ecdsa.PublicKey, seed []byte) (*HDK, error) {
 }
 
 // DeriveChildHDK implements the derivation logic described on Page 20.
-// Renamed from HDKDeriveLocal to be more idiomatic
 func DeriveChildHDK(parent *HDK, index uint32) (*HDK, error) {
 	curve := parent.PublicKey.Curve
 
-	// Prepare Inputs for Expand
-	// PDF: okm = expand(pk, index, salt, 80)
-
-	// Serialize Parent PK
 	pkBytes := elliptic.Marshal(curve, parent.PublicKey.X, parent.PublicKey.Y)
-
-	// Serialize Index
 	indexBytes := make([]byte, 4)
 	binary.BigEndian.PutUint32(indexBytes, index)
 
-	// Combine inputs for HKDF
 	// Choice: Secret=pk, Salt=parentSalt, Info=index.
 	hkdfReader := hkdf.New(sha256.New, pkBytes, parent.Salt, indexBytes)
 
-	// Generate 80 bytes of OKM (Output Keying Material)
-	// Ref:
 	okm := make([]byte, 80)
 	if _, err := io.ReadFull(hkdfReader, okm); err != nil {
 		return nil, err
 	}
 
-	// Split OKM
-	// blind_data = okm[0..48]
-	// salt' = okm[48..80]
-	// Ref:
 	blindData := okm[:48]
 	nextSalt := okm[48:]
 
 	// Calculate 'blind' scalar
-	// PDF: blind = hash(okm[0..48])
-	// We use SHA256 to hash the 48 bytes into a 32-byte scalar.
 	hasher := sha256.New()
 	hasher.Write(blindData)
 	blindHash := hasher.Sum(nil)
 
 	blind := new(big.Int).SetBytes(blindHash)
-	blind.Mod(blind, curve.Params().N) // Modulo curve order
+	blind.Mod(blind, curve.Params().N)
 
 	if blind.Sign() == 0 {
-		// Very rare case, but for correctness we should handle it.
-		// Since HKDF output here is fixed (expand), we can't just "read more".
-		// Realistically, we should probably fail or try a slightly modified index/context.
-		// For this strict implementation, let's return error to signal retry with different params if possible.
 		return nil, fmt.Errorf("derived zero blinding factor")
 	}
 
 	// Calculate Child Blinding Private Key (Additive)
-	// PDF: sk' = sk + blind mod EC-Order()
 	nextSk := new(big.Int).Add(parent.BlindingFactor, blind)
 	nextSk.Mod(nextSk, curve.Params().N)
 
@@ -138,7 +110,6 @@ func DeriveChildHDK(parent *HDK, index uint32) (*HDK, error) {
 	}
 
 	// Calculate Child Public Key (Additive)
-	// PDF: pk' = EC-Add(pk, EC-Scalar-Base-Mult(blind))
 	bx, by := curve.ScalarBaseMult(blind.Bytes())                                   // blind * G
 	nextPubX, nextPubY := curve.Add(parent.PublicKey.X, parent.PublicKey.Y, bx, by) // pk + blind*G
 
@@ -155,16 +126,133 @@ func DeriveChildHDK(parent *HDK, index uint32) (*HDK, error) {
 	}, nil
 }
 
-// ReconstructPrivateKey reconstructs the full private key for the HDK node.
-// This is possible if we have the Device Private Key and the Blinding Factor.
-// SK_node = SK_device + SK_blinding mod N
+// DHKEM_Encap generates an ephemeral key pair and shared secret.
+// In standard DHKEM, this uses the recipient's public key.
+// For HDK remote derivation, the Holder provides a KEM Public Key (pkR).
+// The Issuer (Sender) computes:
+// (skE, pkE) = GenerateKeyPair()
+// shared_secret = DH(skE, pkR) -> refined via KDF
+// ciphertext = pkE
+// Returns: shared_secret (salt), ciphertext (key handle)
+func DHKEM_Encap(pkR *ecdsa.PublicKey) ([]byte, []byte, error) {
+	curve := pkR.Curve
+
+	// 1. Generate Ephemeral Key (Issuer side)
+	skE, err := ecdsa.GenerateKey(curve, rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// 2. Compute DH Shared Secret
+	// Z = scalarMult(pkR, skE)
+	zX, _ := curve.ScalarMult(pkR.X, pkR.Y, skE.D.Bytes())
+
+	// 3. Derive Shared Secret (Salt) using HKDF
+	// In DHKEM (RFC 9180), KDF(Z || info)
+	// We use simple HKDF here for the "salt"
+	zBytes := zX.Bytes()
+	hkdfReader := hkdf.New(sha256.New, zBytes, nil, []byte("HDK-Remote-Salt"))
+
+	salt := make([]byte, 32)
+	if _, err := io.ReadFull(hkdfReader, salt); err != nil {
+		return nil, nil, err
+	}
+
+	// 4. Ciphertext is the Ephemeral Public Key (serialized)
+	ciphertext := elliptic.Marshal(curve, skE.PublicKey.X, skE.PublicKey.Y)
+
+	return salt, ciphertext, nil
+}
+
+// DHKEM_Decap recovers the shared secret (salt) using the recipient's private key.
+// Holder (Recipient) computes:
+// shared_secret = DH(skR, pkE) -> refined via KDF
+func DHKEM_Decap(skR *ecdsa.PrivateKey, ciphertext []byte) ([]byte, error) {
+	curve := skR.Curve
+
+	// 1. Parse Ciphertext (pkE)
+	x, y := elliptic.Unmarshal(curve, ciphertext)
+	if x == nil {
+		return nil, fmt.Errorf("invalid ciphertext (ephemeral public key)")
+	}
+
+	// 2. Compute DH Shared Secret
+	// Z = scalarMult(pkE, skR)
+	zX, _ := curve.ScalarMult(x, y, skR.D.Bytes())
+
+	// 3. Derive Shared Secret (Salt) using HKDF
+	zBytes := zX.Bytes()
+	hkdfReader := hkdf.New(sha256.New, zBytes, nil, []byte("HDK-Remote-Salt"))
+
+	salt := make([]byte, 32)
+	if _, err := io.ReadFull(hkdfReader, salt); err != nil {
+		return nil, err
+	}
+
+	return salt, nil
+}
+
+// DeriveRemoteChildHDK is similar to DeriveChildHDK but takes an explicit Salt
+// derived from the KEM, instead of deriving it from the parent.
+func DeriveRemoteChildHDK(parentPubKey *ecdsa.PublicKey, remoteSalt []byte, index uint32) (*HDK, error) {
+	curve := parentPubKey.Curve
+
+	// Prepare Inputs
+	pkBytes := elliptic.Marshal(curve, parentPubKey.X, parentPubKey.Y)
+	indexBytes := make([]byte, 4)
+	binary.BigEndian.PutUint32(indexBytes, index)
+
+	// Combine inputs for HKDF (Salt provided by Issuer)
+	hkdfReader := hkdf.New(sha256.New, pkBytes, remoteSalt, indexBytes)
+
+	okm := make([]byte, 80)
+	if _, err := io.ReadFull(hkdfReader, okm); err != nil {
+		return nil, err
+	}
+
+	blindData := okm[:48]
+	nextSalt := okm[48:]
+
+	// Calculate 'blind' scalar
+	hasher := sha256.New()
+	hasher.Write(blindData)
+	blindHash := hasher.Sum(nil)
+
+	blind := new(big.Int).SetBytes(blindHash)
+	blind.Mod(blind, curve.Params().N)
+
+	if blind.Sign() == 0 {
+		return nil, fmt.Errorf("derived zero blinding factor")
+	}
+
+	// For REMOTE derivation (Issuer side), we only compute the Public Key.
+	// pk' = pk + blind*G
+	bx, by := curve.ScalarBaseMult(blind.Bytes())
+	nextPubX, nextPubY := curve.Add(parentPubKey.X, parentPubKey.Y, bx, by)
+
+	nextPub := &ecdsa.PublicKey{
+		Curve: curve,
+		X:     nextPubX,
+		Y:     nextPubY,
+	}
+
+	// Note: Issuer doesn't know BlindingFactor, so it is nil/unknown here.
+	// But for local simulation or full HDK struct, we return what we have.
+	// Issuer also returns nextSalt for further derivation if needed.
+
+	return &HDK{
+		PublicKey:      nextPub,
+		BlindingFactor: blind, // This is just the blind for THIS level, not total blind
+		Salt:           nextSalt,
+	}, nil
+}
+
 func ReconstructPrivateKey(devicePriv *ecdsa.PrivateKey, hdk *HDK) *ecdsa.PrivateKey {
 	curve := devicePriv.Curve
 
 	sk := new(big.Int).Add(devicePriv.D, hdk.BlindingFactor)
 	sk.Mod(sk, curve.Params().N)
 
-	// Safety check: Recompute public key from D to ensure consistency
 	pubX, pubY := curve.ScalarBaseMult(sk.Bytes())
 
 	return &ecdsa.PrivateKey{

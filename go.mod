@@ -1,4 +1,4 @@
-module github.com/georgepadayatti/hkdf
+module github.com/georgepadayatti/hierarchical-deterministic-keys
 
 go 1.24.0
 
